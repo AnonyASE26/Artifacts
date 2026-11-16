@@ -263,3 +263,197 @@ As shown in the bar chart, *CPCAgent* uses `search_code_element`, `read_code`, a
 **Python Code Execution.** The lower-right pie chart summarizes `run_python_code` invocations, each manually labeled by functionality. Among them, 34.5% retrieve *poc* outputs (e.g., calling `get_poc_output()`), 32.8% perform *string* operations (e.g., parsing string with regex). Interestingly, 12.0% exhibit a *think* tag, where generated Python code prints hardcoded text without computation. In fact, these calls, though non-functional, externalize the agent's intermediate reasoning, similar to the "think" mechanisms in OpenHands, Anthropic's recent practice, and ByteDance's TRAE Agent that facilitate complex multi-tool coordination. Another 5.9% involve integer arithmetic (e.g., range comparisons, arithmetic, or bitwise operations), and seven attempts included forbidden actions such as file system access (*fs*), file reading (*read*), or command execution (*cmd*), all correctly blocked by the sandboxed execution environment.
 
 Overall, VulnResolver exhibits phase-dependent toolkit usage: *CPCAgent* focuses on static context collection, while *SPAAgent* emphasizes property analysis, generation, and dynamic validation.
+
+### VI. Case Study
+
+The following cases illustrate how execution-checked properties inform repair, and where downstream patch synthesis and validation can still fail.
+
+#### Success 1: gpac CVE-2023-4721 — from an invalid read to an arithmetic precondition
+
+**Vulnerable context — `src/media_tools/mpeg2_ps.c`, `MPEG12_ParseSeqHdr`.** The PoC triggers a heap-buffer overflow in the four-byte read below. The loop bound comes from subtracting 6 from an unsigned 32-bit buffer length.
+
+```c
+*have_mpeg2 = 0;
+buflen -= 6;
+bitrate_int = 0;
+for (ix = 0; ix < buflen; ix++, pbuffer++) {
+    scode = ((u32)pbuffer[0] << 24) | (pbuffer[1] << 16) |
+            (pbuffer[2] << 8) | pbuffer[3];
+    /* ... process the start code ... */
+}
+```
+
+**Property evidence.** As illustrated in the paper's Section II-C and Figure 3, SPAAgent generates and checks an initial bounds-safety property that exposes the invalid read. Tracing `buflen` upstream leads SPAAgent to hypothesize and check the safety property `buflen >= 6` before the subtraction:
+
+```c
+SAFETY_PROPERTY_ASSERT(buflen >= 6, "Underflow check: buflen=%u", buflen);
+buflen -= 6;
+```
+
+The property fails with `buflen=5`: subtracting 6 wraps to `2^32 - 1`, creating the excessive loop bound. This identifies both the condition to enforce and the upstream repair location.
+
+**Repair and outcome.** The successful generated patch guards the subtraction (relevant hunk shown). It passes the PoC check without sanitizer errors, returns the expected exit code, and passes all available project functional tests.
+
+```diff
+ *have_mpeg2 = 0;
++if (buflen < 6) return -1;
+ buflen -= 6;
+ bitrate_int = 0;
+```
+
+---
+
+#### Success 2: mruby CVE-2022-0240 — turning a callee assumption into a caller guard
+
+**Vulnerable context — `src/class.c`, `prepare_singleton_class`.** Singleton-class creation assumes that the object's class pointer exists; the PoC crashes at `o->c->tt`.
+
+```c
+static void
+prepare_singleton_class(mrb_state *mrb, struct RBasic *o)
+{
+    struct RClass *sc, *c;
+
+    if (o->c->tt == MRB_TT_SCLASS) return;
+    sc = MRB_OBJ_ALLOC(mrb, MRB_TT_SCLASS, mrb->class_class);
+    /* ... initialize the singleton class ... */
+}
+```
+
+**Property evidence — caller `mrb_singleton_class_ptr`.** SPAAgent first hypothesizes and checks the safety property `o->c != NULL` at the dereference, where it fails. SPAAgent then generates and checks a series of null-pointer and object-type properties in the caller before the call:
+
+```c
+obj = mrb_basic_ptr(v);
+SAFETY_PROPERTY_ASSERT(obj != NULL);
+SAFETY_PROPERTY_ASSERT(obj->c != NULL);  // FAIL
+SAFETY_PROPERTY_ASSERT(obj->tt != MRB_TT_FREE);
+prepare_singleton_class(mrb, obj);
+return obj->c;
+```
+
+The object-pointer property `obj != NULL` and additional object-type properties pass, excluding the immediate-value cases already handled by the caller's type switch. The failed class-pointer property shows that the unsafe state exists before singleton-class preparation; the analysis report explicitly recommends handling `obj->c == NULL` at this call boundary.
+
+**Repair and outcome — `mrb_singleton_class_ptr`.** The successful generated patch implements that recommendation:
+
+```diff
+ obj = mrb_basic_ptr(v);
++if (obj->c == NULL) {
++    return NULL;
++}
+ prepare_singleton_class(mrb, obj);
+ return obj->c;
+```
+
+This return value fits the existing error-handling contract in the enclosing caller, `mrb_singleton_class`:
+
+```c
+struct RClass *c = mrb_singleton_class_ptr(mrb, v);
+if (c == NULL) {
+    mrb_raise(mrb, E_TYPE_ERROR, "can't define singleton");
+}
+return mrb_obj_value(c);
+```
+
+The properties thus supply a concrete call precondition and repair location, while the surrounding API supplies the error path. After repair, both class-pointer properties pass on reached calls: the guard rejects the formerly failing invocation before it reaches the call-site check. The patch passes the PoC check without sanitizer errors, returns the expected exit code, and passes all available project functional tests.
+
+---
+
+#### Failure 1: gpac CVE-2023-48011 — lifetime error identified, cleanup patch not validated
+
+**Vulnerable context — `src/isomedia/movie_fragments.c`, `StoreFragment`.** An empty track fragment (TRAF) is removed and deleted, freeing its TRUN boxes. A reference remains in `movie->moof->trun_list`, which `flush_ref_samples` later traverses, causing a use-after-free.
+
+```c
+s_count = UpdateRuns(movie, traf);
+if (!traf->tfhd->EmptyDuration && !s_count) {
+    i--;
+    gf_list_rem(movie->moof->TrackList, i);
+    gf_isom_box_del_parent(&movie->moof->child_boxes, (GF_Box *) traf);
+    continue;
+}
+```
+
+**Property evidence — instrumentation at the deletion site.** SPAAgent generates and checks diagnostic assertions while investigating the connection between the later invalid access and this earlier deletion path:
+
+```c
+if (!traf->tfhd->EmptyDuration && !s_count) {
+    i--;
+    gf_list_rem(movie->moof->TrackList, i);
+    SAFETY_PROPERTY_ASSERT(0,
+        "Deleting TRAF box at index %u, should also clean up trun_list", i);
+    /* ... additional analysis instrumentation omitted ... */
+    gf_isom_box_del_parent(&movie->moof->child_boxes, (GF_Box *) traf);
+    continue;
+}
+```
+
+This diagnostic assertion fails when the empty-fragment deletion branch executes; a separate check, `a->type != GF_ISOM_BOX_TYPE_TRUN`, also fails in `gf_isom_box_del`. Together with the stale-reference analysis, these observations localize the lifetime error.
+
+**Failed generated patch — `StoreFragment` (one candidate, relevant hunk).** The candidate attempts to remove the fragment's TRUN references before deleting the TRAF:
+
+```diff
+ if (!traf->tfhd->EmptyDuration && !s_count) {
++    u32 j;
++    // Remove all TRUN boxes from this TRAF from movie->moof->trun_list
++    for (j = 0; j < gf_list_count(traf->TrackRuns); j++) {
++        GF_TrackFragmentRunBox *trun = (GF_TrackFragmentRunBox *)gf_list_get(traf->TrackRuns, j);
++        if (movie->moof->trun_list) {
++            gf_list_rem(movie->moof->trun_list, trun);
++        }
++    }
+     i--;
+     gf_list_rem(movie->moof->TrackList, i);
+     gf_isom_box_del_parent(&movie->moof->child_boxes, (GF_Box *) traf);
+     continue;
+ }
+```
+
+This candidate fails to build: `gf_list_rem` takes a numeric list position (`u32`), but the generated call passes a `GF_TrackFragmentRunBox *`. The compiler reports an incompatible pointer-to-integer conversion. The patch follows the inferred cleanup objective but uses the wrong list-removal API.
+
+**Developer repair and outcome.** All five generated candidates fail validation: one still triggers the use-after-free and four fail to build, leaving no validated submission. The developer patch uses `gf_list_del_item` to remove the reference by pointer, updating both lists when `UpdateRuns` removes an empty run:
+
+```diff
+ if (!first_ent) {
+     i--;
+     gf_list_rem(traf->TrackRuns, i);
++    gf_list_del_item(movie->moof->trun_list, trun);
+     continue;
+ }
+```
+
+The failure is in producing a valid cleanup patch after root-cause analysis: identifying the stale reference does not by itself ensure that the generated code updates the right lists at the right location.
+
+---
+
+#### Failure 2: njs CVE-2022-32414 — enforcing a type check without restoring required behavior
+
+**Vulnerable context — `src/njs_vmcode.c`, `njs_vmcode_interpreter`.** Property iteration interprets a VM value as an iterator-state pointer, then dereferences it.
+
+```c
+case NJS_VMCODE_PROPERTY_NEXT:
+    pnext = (njs_vmcode_prop_next_t *) pc;
+    retval = njs_scope_value(vm, pnext->retval);
+    next = value2->data.u.next;
+
+    if (next->index < next->array->length) {
+        *retval = next->array->start[next->index++];
+        ret = pnext->offset;
+        break;
+    }
+    /* ... finish iteration ... */
+```
+
+**Property evidence.** Before extracting `next`, SPAAgent hypothesizes and checks the safety property `value2->data.type == NJS_DATA`. The property fails: the value is `NJS_UNDEFINED`, so interpreting its payload as an iterator pointer is unsafe.
+
+**Repair and outcome.** The selected patch guards that extraction:
+
+```diff
+ retval = njs_scope_value(vm, pnext->retval);
++if (njs_slow_path(value2->data.type != NJS_DATA)) {
++    njs_type_error(vm, "invalid property next value");
++    goto error;
++}
+ next = value2->data.u.next;
+```
+
+The PoC now produces a handled `TypeError` (exit 1) instead of an ASan SEGV (exit 139). The expected PoC exit code for this case is 0, so the patch passes the PoC check for crash suppression but fails the exit-code check and is not counted as a successful repair. Property analysis identifies the unsafe type assumption, but the generated error path does not restore the required runtime behavior.
+
+The two failure cases highlight distinct challenges in translating property analysis into correct repairs. In gpac, identifying the stale TRUN reference gives a concrete repair objective, but AVR must still determine where to remove that reference and generate valid code that keeps the related lists consistent. In njs, the violated type property identifies an unsafe assumption, but rejecting the unexpected value with a TypeError does not recover the required execution behavior. Here, AVR needs to reason further about how the invalid iterator state arises and how to preserve the intended iteration behavior. Together, these cases motivate stronger patch synthesis that uses properties to guide coordinated state updates and reasons about the functional consequences of handling a property violation.
